@@ -21,5 +21,10 @@ mlflow==3.18.0
 minio==7.2.20
 urllib3==2.8.0
 
+# DuckDB Quack client; match the Docker service version.
+duckdb==2.0.0
+duckdb-core-ext-httpfs==2.0.0
+duckdb-core-ext-quack==2.0.0
+
 # Tests
 pytest==9.2.0

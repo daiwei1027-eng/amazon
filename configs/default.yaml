@@ -30,6 +30,7 @@ train:
   horizon: 30
   train_batch_size: 32
   valid_batch_size: 8
+  test_batch_size: 8
   epochs: 100
   criterion: mae
   patience: 5
@@ -103,3 +104,8 @@ services:
     host: localhost
     ports:
       tracking: 5000
+
+  duckdb:
+    host: 127.0.0.1
+    ports:
+      quack: 9494

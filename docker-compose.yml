@@ -50,6 +50,23 @@ services:
       start_period: 30s
 
 
+  duckdb:
+    build: ./docker/duckdb
+    environment:
+      DUCKDB_PATH: /var/lib/duckdb/evaluation.duckdb
+      DUCKDB_QUACK_TOKEN: ${DUCKDB_QUACK_TOKEN:-}
+    ports:
+      - "127.0.0.1:9494:9494"
+    volumes:
+      - duckdb_data:/var/lib/duckdb
+    healthcheck:
+      test: ["CMD", "python", "server.py", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 volumes:
   minio_data:
   mlflow_data:
+  duckdb_data:

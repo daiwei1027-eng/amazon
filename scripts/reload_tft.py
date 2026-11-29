@@ -10,6 +10,7 @@ from etc.tft_dataset import TFTDataset
 from models.tft import TFT
 from scripts.create_dataloader import create_dataloader
 from scripts.evaluate import evaluate
+from scripts.forecast_predictions import collect_window_predictions
 from scripts.split_m5 import split_dataset_by_time
 
 
@@ -38,7 +39,8 @@ def main() -> None:
         / config["features"]["directory"] / config["features"]["filename"]
     )
     sales = pl.read_parquet(data_path)
-    tft_config = config["train"]["tft"]
+    train_config = config["train"]
+    tft_config = train_config["tft"]
     observed_features = tft_config["history_observed_features"]
     known_features = tft_config["known_future_features"]
 
@@ -55,8 +57,8 @@ def main() -> None:
         for name, mapping in static_mappings.items()
     }
 
-    lookback = config["train"]["lookback"]
-    horizon = config["train"]["horizon"]
+    lookback = train_config["lookback"]
+    horizon = train_config["horizon"]
     dataset = TFTDataset(
         sales,
         lookback,
@@ -66,7 +68,7 @@ def main() -> None:
         static_mappings=static_mappings,
         warmup=config["features"]["warm_up"],
     )
-    _, valid_dataset, _ = split_dataset_by_time(
+    _, valid_dataset, test_dataset = split_dataset_by_time(
         dataset,
         train_end=date.fromisoformat(config["split"]["train_end"]),
         validation_end=date.fromisoformat(config["split"]["validation_end"]),
@@ -74,8 +76,11 @@ def main() -> None:
     )
     valid_dataloader = create_dataloader(
         valid_dataset,
-        batch_size=config["train"]["valid_batch_size"],
+        batch_size=train_config["valid_batch_size"],
         shuffle=False,
+    )
+    test_dataloader = create_dataloader(
+        test_dataset, train_config["test_batch_size"], shuffle=False
     )
 
     model = TFT(
@@ -104,6 +109,14 @@ def main() -> None:
     print(f"Saved {checkpoint['metric_name']}:", checkpoint["valid_loss"])
     for name, value in results.items():
         print(f"{name}: {value:.6f}")
+    test_results = {
+        name: evaluate(model, device, test_dataloader, criterion)
+        for name, criterion in loss_functions.items()
+    }
+    for name, value in test_results.items():
+        print(f"TEST:{name}: {value:.6f}")
+    predictions_df = collect_window_predictions(model, device, test_dataloader)
+    print(predictions_df.head())
 
 
 if __name__ == "__main__":

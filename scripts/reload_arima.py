@@ -10,6 +10,7 @@ from tqdm import tqdm
 
 from etc.arima_dataset import ARIMADataset
 from etc.losses import mae_loss, rmse_loss, wape_loss
+from scripts.arima_predictions import arima_predictions_to_frame
 from scripts.split_arima import split_arima_by_time
 
 
@@ -95,10 +96,16 @@ def main() -> dict[str, float]:
         for name, criterion in loss_functions.items()
     }
 
+    predictions_df = arima_predictions_to_frame(
+        dataset, validation_parts, all_predictions, forecast_origin=train_end
+    )
+
     print("Run:", RUN_NAME)
     print("Loaded models:", len(model_paths))
     for name, value in results.items():
         print(f"{name}: {value:.6f}")
+    print("Validation predictions:")
+    print(predictions_df.head())
     return results
 
 

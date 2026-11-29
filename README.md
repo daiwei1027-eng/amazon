@@ -155,7 +155,7 @@ python -m etc.features
 
 当前 train.py 已读取 TFT 的 hidden_size、num_layers，但尚未显式透传配置中的 dropout、num_heads；本次实际默认值为 0.0/1，与 YAML 相同。后续调整这两个参数前需同步构造调用，不能仅改配置就宣称实验参数生效。
 
-常用入口已统一到 Makefile：
+常用入口已统一到 Makefile。首次启动前，按下文 Docker 服务一节填写 `.env`。
 
 ```powershell
 make help
@@ -165,7 +165,7 @@ make health
 make train
 ```
 
-`make status` 查看服务状态，`make logs` 查看 MLflow 日志，`make test` 运行普通测试，`make down` 停止服务并移除容器，保留命名卷。直接运行 `make` 显示帮助。Makefile 命令行使用 Tab 缩进。
+`make up` 启动 MinIO、MLflow 和 DuckDB，并等待三个服务就绪。`make health` 检查三个服务，`make status` 查看容器状态。`make down` 停止并移除三个服务的容器，同时保留命名卷。`make logs` 查看 MLflow 日志，`make test` 运行普通测试，直接运行 `make` 显示帮助。
 
 配置 `train.logs_enable=true` 时，训练需要能访问 MLflow；设为 false 时跳过 MLflow 调用。TensorBoard 仍由现有 writer 独立记录。无 Make 时，训练与测试入口分别为 `python -m scripts.train` 和 `python -m pytest tests -q`。
 
@@ -188,11 +188,14 @@ data/<模型类名_时间戳>/checkpoints/checkpoint_0001.pt
 恢复评估入口：
 
 ```powershell
-python -m scripts.reload
+python -m scripts.reload_LSTM
 python -m scripts.reload_tft
+python -m scripts.reload_arima
+python -m scripts.reload_naive
+python -m scripts.reload_seasonal_naive
 ```
 
-LSTM 使用 scripts/reload.py，TFT 使用 scripts/reload_tft.py，均只复评验证集。LSTM 脚本手动选择 checkpoint 路径，当前指向本日 15 特征运行；TFT 脚本通过 RUN_NAME 选择运行，当前默认指向 year_offset 版 `TFT_20261108_133756_506473`。两者从可变的当前 YAML 读取输入与结构，仍需匹配当次训练配置，不是全自动的模型恢复工具。
+各模型分别使用上述入口，当前均只复评验证集。LSTM、TFT、ARIMA 通过 RUN_NAME 选择本地模型产物：LSTM 默认指向 15 特征运行 `LSTM_20261108_092617_264492`，TFT 默认指向 year_offset 版 `TFT_20261108_133756_506473`，ARIMA 默认指向 `ARIMA_20261109_130137_643863`。Naive 与 Seasonal Naive 没有训练权重，按配置直接重建并评估。脚本读取当前 YAML，仍需匹配当次数据、输入和结构；各入口可直接运行，不依赖 train.model 的当前选择。
 
 - 单变量对照：`LSTM_20261106_125457_191257/checkpoints/best.pt`，input_size=1，输入列为 null。
 - 多变量对照：`LSTM_20261106_120946_436213/checkpoints/best.pt`，input_size=12，输入列为上面的完整有序列表。
@@ -208,13 +211,14 @@ LSTM 使用 scripts/reload.py，TFT 使用 scripts/reload_tft.py，均只复评�
 
 ## Docker 服务
 
-当前 Compose 包含 MinIO 和 MLflow：
+Compose 默认启动 MinIO、MLflow 和 DuckDB。
 
 | 服务 | 本机访问地址 | 持久化 |
 | --- | --- | --- |
 | MinIO 数据 API | `127.0.0.1:9000` | `minio_data:/minio_data` |
 | MinIO 管理网页 | [localhost:9001](http://localhost:9001) | 同上 |
 | MLflow 网页及 Tracking API | [localhost:5000](http://localhost:5000) | `mlflow_data:/mlflow_data` |
+| DuckDB Quack | `quack:127.0.0.1:9494` | `duckdb_data:/var/lib/duckdb` |
 
 MinIO 使用 `ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z`，MLflow 使用 `ghcr.io/mlflow/mlflow:v3.18.0-full`。MLflow 的实验元数据位于容器内 `/mlflow_data/mlflow.db`，文件产物位于 `/mlflow_data/experiments_records`。它们都由命名卷持久保存；MinIO 数据与 MLflow 产物当前分别管理。
 
@@ -223,9 +227,20 @@ MinIO 使用 `ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z`，MLflow �
 ```dotenv
 MINIO_ROOT_USER=replace_with_your_user
 MINIO_ROOT_PASSWORD=replace_with_your_password
+DUCKDB_QUACK_TOKEN=replace_with_your_generated_token
 ```
 
-`make health` 检查 MLflow `/health`、MinIO API `/minio/health/ready`，以及 MinIO 管理网页 `/`。这是可达性/就绪检查，文件上传能力另外通过集成测试确认。
+`make health` 检查 MLflow `/health`、MinIO API `/minio/health/ready`、MinIO 管理网页 `/`，并连接 DuckDB 执行 `SELECT 1`。
+
+DuckDB 用于查询验证和测试预测明细。运行 `python -c "import secrets; print(secrets.token_hex(32))"` 生成令牌，将生成值写入项目 `.env` 的 `DUCKDB_QUACK_TOKEN`，然后启动并检查服务。
+
+```powershell
+make up
+make status
+make health
+```
+
+服务通过 Quack 协议接收 SQL 查询，宿主端口仅绑定在 `127.0.0.1:9494`。容器内数据库文件为 `/var/lib/duckdb/evaluation.duckdb`，由 `duckdb_data` 卷持久保存。健康检查使用令牌连接服务器并执行 `SELECT 1`。预测导出接入后，reload 将通过服务写入 `predictions` 表。
 
 数据上传入口为 `python -m scripts.ingest_minio_bucket`。当前训练直接读取本地 Parquet；包含 year_offset 的当前 25 列特征对象是否已同步到 MinIO 尚未核实。raw 自动入库与 DuckDB 不作为当前冻结前置条件。
 
@@ -277,7 +292,9 @@ MinIO 测试上传、下载、比较并清理自己的测试对象；MLflow 测�
 | `scripts/train_one_epoch.py`、`scripts/evaluate.py` | 训练、全局指标汇总与验证 |
 | `scripts/train.py` | fit、早停、checkpoint、实验和参数装配 |
 | `scripts/mlflow_tracking.py` | 活动 Run 内的文件上传 |
-| `scripts/reload.py` | 加载选定模型，输出三个验证指标 |
+| `scripts/reload_LSTM.py` | 恢复选定的 LSTM 最佳模型并输出三个验证指标 |
+| `scripts/reload_naive.py`、`scripts/reload_seasonal_naive.py` | 重建两种朴素基线并复评验证集 |
+| `scripts/reload_arima.py` | 恢复逐序列 ARIMA 拟合结果并复评验证集 |
 | `scripts/reload_tft.py` | 重建静态映射、恢复 TFT 最佳模型并复评验证集 |
 | `models/baseline.py`、`models/SeasonNaive.py`、`models/lstm.py` | 两种基线和 LSTM |
 | `models/grn.py`、`models/vsn.py`、`models/attention.py`、`models/tft.py` | 自定义 TFT 组件与完整单值预测 |
