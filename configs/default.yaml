@@ -25,7 +25,7 @@ features:
 train:
   seed: 42
   logs_enable: True
-  model: tft
+  model: arima
   lookback: 56
   horizon: 30
   train_batch_size: 32
@@ -84,6 +84,9 @@ train:
     num_layers: 1
     dropout: 0.0
     num_heads: 1
+  arima:
+    horizon: 30
+    order: [1,1,1]
 
 
 services:

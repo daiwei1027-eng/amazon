@@ -1,26 +1,30 @@
-import polars as pl
-from pathlib import Path
-import yaml
-import torch
-import random
-import numpy as np
-from etc.losses import mae_loss,rmse_loss,wape_loss
-from models.baseline import NaiveBaseline
-from models.SeasonNaive import SeasonalNaiveBaseline
-from torch.utils.tensorboard import SummaryWriter
-from datetime import datetime
-import mlflow
-from scripts.mlflow_tracking import log_artifact_file
-from scripts.split_m5 import split_dataset_by_time
-from datetime import date
-from models.lstm import LSTM
-from scripts.create_dataset import create_dataset
-from scripts.create_dataloader import create_dataloader
-from scripts.train_one_epoch import train_one_epoch
-from scripts.evaluate import evaluate
 from contextlib import nullcontext
-from models.tft import TFT
+from datetime import date, datetime
+from pathlib import Path
+import random
+
+import mlflow
+import numpy as np
+import polars as pl
+import torch
+import yaml
+from torch.utils.tensorboard import SummaryWriter
+
+from etc.losses import mae_loss, rmse_loss, wape_loss
 from etc.tft_dataset import TFTDataset
+from models.baseline import NaiveBaseline
+from models.lstm import LSTM
+from models.SeasonNaive import SeasonalNaiveBaseline
+from models.tft import TFT
+from scripts.create_dataloader import create_dataloader
+from scripts.create_dataset import create_dataset
+from scripts.evaluate import evaluate
+from scripts.mlflow_tracking import log_artifact_file
+from scripts.run_arima import run_arima
+from scripts.split_m5 import split_dataset_by_time
+from scripts.train_one_epoch import train_one_epoch
+
+
 def fit(
     model,
     device,
@@ -159,164 +163,220 @@ writer: SummaryWriter | None = None,
                 f"best_valid_loss={best_loss:.6f}"
             )
             break
-    return train_loss, valid_loss
+    return  valid_loss
+
 
 def main() -> None:
     project_root = Path(__file__).resolve().parents[1]
     config_path = project_root / "configs" / "default.yaml"
     with config_path.open(encoding="utf-8") as file:
         config = yaml.safe_load(file)
-    data_config = config["data"]
-    output_config = data_config["output"]
-    seed = config["train"]["seed"]
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    model_key = config["train"]["model"]
-    feature_column = {
-        "naive": None,
-        "seasonal_naive": None,
-        "lstm": config["train"]["lstm"]["feature_columns"],
-        "tft": (
-                config["train"]["tft"]["history_observed_features"]
-                + config["train"]["tft"]["known_future_features"]
-        ),
-    }
-    feature_columns = feature_column[model_key]
-    input_size = len(feature_columns) if feature_columns is not None else 1
-    data_dict = project_root / config["data"]["directory"] / config["features"]["directory"]/config["features"]["filename"]
-    sales = pl.read_parquet(data_dict)
-    lookback = config["train"]["lookback"]
-    horizon = config["train"]["horizon"]
-    warm_up=config["features"]["warm_up"]
-    train_end = date.fromisoformat(config["split"]["train_end"])
-    validation_end = date.fromisoformat(
-        config["split"]["validation_end"]
-    )
-    test_end = date.fromisoformat(config["split"]["test_end"])
-    history_observed_features = config["train"]["tft"]["history_observed_features"]
-    known_future_features = config["train"]["tft"]["known_future_features"]
-    static_features = config["train"]["tft"]["static_features"]
-    static_mappings = {}
-    for name in static_features:
-        values = sorted(sales[name].unique().to_list())
-        static_mappings[name] = {
-            value: index
-            for index, value in enumerate(values)
-        }
 
-    static_cardinalities = {
-        name: len(mapping)
-        for name, mapping in static_mappings.items()
-    }
-    num_observed=len(history_observed_features)
-    num_future=len(known_future_features)
-    sales_dataset=TFTDataset(sales,lookback,horizon,history_observed_features=history_observed_features,known_future_features=known_future_features,static_mappings=static_mappings,warmup=warm_up)if model_key=="tft" else create_dataset(sales,lookback,horizon,feature_columns=feature_columns,warm_up=warm_up)
-    train_dataset,valid_dataset,test_dataset = split_dataset_by_time(sales_dataset,train_end,validation_end,test_end)
-    train_batch_size=config["train"]["train_batch_size"]
-    valid_batch_size=config["train"]["valid_batch_size"]
-    epochs = config["train"]["epochs"]
-    train_dataloader = (create_dataloader(train_dataset, train_batch_size, shuffle=True))
-    valid_dataloader = (create_dataloader(valid_dataset, valid_batch_size, shuffle=False))
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    data_config = config["data"]
+    feature_config = config["features"]
+    split_config = config["split"]
+    train_config = config["train"]
+
+    model_key = train_config["model"]
+    if model_key not in {"naive", "seasonal_naive", "lstm", "tft", "arima"}:
+        raise ValueError(f"Unsupported model: {model_key}")
     loss_functions = {
         "mae": mae_loss,
         "rmse": rmse_loss,
         "wape": wape_loss,
     }
-    criterion = loss_functions[config["train"]["criterion"]]
-    season_length=config["train"]["season_length"]
-    lstm_num_layers=config["train"]["lstm"]["num_layers"]
-    lstm_hidden_size=config["train"]["lstm"]["hidden_size"]
-    tft_num_layers=config["train"]["tft"]["num_layers"]
-    tft_hidden_size=config["train"]["tft"]["hidden_size"]
+    criterion_name = train_config["criterion"]
+    if criterion_name not in loss_functions:
+        raise ValueError(f"Unsupported criterion: {criterion_name}")
+    criterion = loss_functions[criterion_name]
 
-    models = {
-        "naive": NaiveBaseline(horizon),
-        "seasonal_naive": SeasonalNaiveBaseline(horizon, season_length),
-        "lstm":LSTM(horizon=horizon,hidden_size=lstm_hidden_size,num_layers=lstm_num_layers,input_size=input_size),
-        "tft":TFT(horizon=horizon,
-        num_observed_features=num_observed,
-        num_known_features=num_future,
-        static_cardinalities=static_cardinalities,
-        hidden_size=tft_hidden_size,
-        num_layers=tft_num_layers,
+    seed = train_config["seed"]
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    logs_enable = train_config["logs_enable"]
+    mlflow_config = config["services"]["mlflow"] if logs_enable else None
+    train_end = date.fromisoformat(split_config["train_end"])
+    validation_end = date.fromisoformat(split_config["validation_end"])
+    test_end = date.fromisoformat(split_config["test_end"])
+    data_path = (
+        project_root / data_config["directory"]
+        / feature_config["directory"] / feature_config["filename"]
+    )
+    sales = pl.read_parquet(data_path)
+
+    # ARIMA 使用独立的逐序列拟合流程。
+    if model_key == "arima":
+        arima_config = train_config["arima"]
+        run_arima(
+            sales,
+            criterion=criterion,
+            train_end=train_end,
+            validation_end=validation_end,
+            test_end=test_end,
+            horizon=arima_config["horizon"],
+            order=tuple(arima_config["order"]),
+            logs_enable=logs_enable,
+            mlflow_config=mlflow_config,
         )
-    }
+        return
 
-    model = models[config["train"]["model"]].to(device)
+    # 其余模型共用窗口、DataLoader 和 fit。
+    lookback = train_config["lookback"]
+    horizon = train_config["horizon"]
+    warm_up = feature_config["warm_up"]
+    train_batch_size = train_config["train_batch_size"]
+    valid_batch_size = train_config["valid_batch_size"]
+    epochs = train_config["epochs"]
+    patience = train_config["patience"]
+    checkpoint_interval = train_config["checkpoint_interval"]
+    checkpoint_directory = train_config["checkpoint_directory"]
+
+    model_params = {}
+    if model_key == "tft":
+        model_config = train_config["tft"]
+        observed_features = model_config["history_observed_features"]
+        known_features = model_config["known_future_features"]
+        static_features = model_config["static_features"]
+        static_mappings = {}
+        for name in static_features:
+            values = sorted(sales[name].unique().to_list())
+            static_mappings[name] = {
+                value: index for index, value in enumerate(values)
+            }
+        static_cardinalities = {
+            name: len(mapping) for name, mapping in static_mappings.items()
+        }
+        feature_columns = observed_features + known_features
+        sales_dataset = TFTDataset(
+            sales,
+            lookback,
+            horizon,
+            history_observed_features=observed_features,
+            known_future_features=known_features,
+            static_mappings=static_mappings,
+            warmup=warm_up,
+        )
+        model_params = {
+            "hidden_size": model_config["hidden_size"],
+            "num_layers": model_config["num_layers"],
+            "dropout": model_config.get("dropout", 0.0),
+            "num_heads": model_config.get("num_heads", 1),
+        }
+        model = TFT(
+            horizon=horizon,
+            num_observed_features=len(observed_features),
+            num_known_features=len(known_features),
+            static_cardinalities=static_cardinalities,
+            **model_params,
+        )
+        model_params.update({
+            "history_observed_features": ",".join(observed_features),
+            "known_future_features": ",".join(known_features),
+            "static_features": ",".join(static_features),
+        })
+    else:
+        feature_columns = (
+            train_config["lstm"]["feature_columns"]
+            if model_key == "lstm" else None
+        )
+        sales_dataset = create_dataset(
+            sales,
+            lookback,
+            horizon,
+            feature_columns=feature_columns,
+            warm_up=warm_up,
+        )
+        if model_key == "lstm":
+            model_config = train_config["lstm"]
+            model_params = {
+                "hidden_size": model_config["hidden_size"],
+                "num_layers": model_config["num_layers"],
+            }
+            model = LSTM(
+                horizon=horizon,
+                input_size=len(feature_columns) if feature_columns is not None else 1,
+                **model_params,
+            )
+        elif model_key == "seasonal_naive":
+            model_params = {"season_length": train_config["season_length"]}
+            model = SeasonalNaiveBaseline(horizon=horizon, **model_params)
+        else:
+            model = NaiveBaseline(horizon)
+
+    input_size = len(feature_columns) if feature_columns is not None else 1
+    train_dataset, valid_dataset, _ = split_dataset_by_time(
+        sales_dataset, train_end, validation_end, test_end
+    )
+    train_dataloader = create_dataloader(
+        train_dataset, train_batch_size, shuffle=True
+    )
+    valid_dataloader = create_dataloader(
+        valid_dataset, valid_batch_size, shuffle=False
+    )
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model = model.to(device)
+
+    optimizer = None
+    optimizer_params = {}
+    if model_key in {"lstm", "tft"}:
+        optimizer_config = train_config["optimizer"]
+        optimizer_params = {
+            "lr": optimizer_config["lr"],
+            "weight_decay": optimizer_config["weight_decay"],
+        }
+        optimizer = torch.optim.AdamW(model.parameters(), **optimizer_params)
+
     model_name = model.__class__.__name__
     run_name = f"{model_name}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     log_dir = project_root / "logs" / "tensorboard" / run_name
     checkpoint_path = (
-            project_root/data_config["directory"]/ run_name
-            / "checkpoints"
+        project_root / data_config["directory"] / run_name / checkpoint_directory
     )
-    checkpoint_interval = config["train"]["checkpoint_interval"]
-    patience = config["train"]["patience"]
-    lr = config["train"]["optimizer"]["lr"]
-    weight_decay = config["train"]["optimizer"]["weight_decay"]
-    optimizer=None
-    logs_enable=config["train"]["logs_enable"]
     if logs_enable:
-        mlflow_host=config["services"]["mlflow"]["host"]
-        mlflow_port=config["services"]["mlflow"]["ports"]["tracking"]
+        mlflow_host = mlflow_config["host"]
+        mlflow_port = mlflow_config["ports"]["tracking"]
         mlflow.set_tracking_uri(f"http://{mlflow_host}:{mlflow_port}")
-        mlflow.set_experiment(f"retail-demand-forecasting")
-
-    if model_key in ("lstm", "tft"):
-        optimizer=torch.optim.AdamW(model.parameters(), lr=lr,weight_decay=weight_decay)
+        mlflow.set_experiment("retail-demand-forecasting")
     run_context = (
         mlflow.start_run(run_name=run_name)
-        if logs_enable
-        else nullcontext()
+        if logs_enable else nullcontext()
     )
     with run_context:
         with SummaryWriter(log_dir=str(log_dir)) as writer:
-            params = {
-                "model": model_name,
-                "criterion": criterion.__name__.removesuffix("_loss"),
-                "input_features": ",".join(feature_columns)
-    if feature_columns is not None
-    else "units_sold",
-                "warm_up": warm_up,
-                "input_size":input_size,
-                "lookback": lookback,
-                "horizon": horizon,
-                "train_batch_size": train_batch_size,
-                "valid_batch_size": valid_batch_size,
-                "epochs_limit": epochs,
-                "patience": patience,
-                "checkpoint_interval": checkpoint_interval,
-                "optimizer": (
-                    optimizer.__class__.__name__
-                    if optimizer is not None
-                    else "none"
-                ),
-                "data_file": str(data_dict),
-                "train_end": train_end.isoformat(),
-                "validation_end": validation_end.isoformat(),
-                "test_end": test_end.isoformat(),
-                "sampling_seed": config["data"]["sampling"]["seed"],
-                "training_seed": seed,
-            }
-
-            if optimizer is not None:
-                params.update({
-                    "lr": lr,
-                    "weight_decay": weight_decay,
-                })
-
-            if config["train"]["model"] == "lstm":
-                params.update({
-                    "hidden_size": lstm_hidden_size,
-                    "num_layers": lstm_num_layers,
-                })
-            elif config["train"]["model"] == "seasonal_naive":
-                params["season_length"] = season_length
             if logs_enable:
+                params = {
+                    "model": model_name,
+                    "criterion": criterion.__name__.removesuffix("_loss"),
+                    "input_features": (
+                        ",".join(feature_columns)
+                        if feature_columns is not None else "units_sold"
+                    ),
+                    "input_size": input_size,
+                    "warm_up": warm_up,
+                    "lookback": lookback,
+                    "horizon": horizon,
+                    "train_batch_size": train_batch_size,
+                    "valid_batch_size": valid_batch_size,
+                    "epochs_limit": epochs,
+                    "patience": patience,
+                    "checkpoint_interval": checkpoint_interval,
+                    "optimizer": (
+                        optimizer.__class__.__name__
+                        if optimizer is not None else "none"
+                    ),
+                    "data_file": str(data_path),
+                    "train_end": train_end.isoformat(),
+                    "validation_end": validation_end.isoformat(),
+                    "test_end": test_end.isoformat(),
+                    "sampling_seed": data_config["sampling"]["seed"],
+                    "training_seed": seed,
+                    **model_params,
+                    **optimizer_params,
+                }
                 mlflow.log_params(params)
-            train_loss, valid_loss = fit(
+            _, valid_loss = fit(
                 model,
                 device,
                 train_dataloader,
@@ -331,7 +391,7 @@ def main() -> None:
                 logs_enable=logs_enable,
             )
 
-    print(f": Valid Loss{valid_loss:.6f}")
+    print(f"Valid Loss: {valid_loss:.6f}")
 
 
 if __name__ == "__main__":
